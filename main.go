@@ -25,8 +25,8 @@ func main() {
 	fileAPath := flag.String("a", "", "Path to the first subtitle file (primary)")
 	fileBPath := flag.String("b", "", "Path to the second subtitle file")
 	outputPath := flag.String("o", "merged.srt", "Path to the output merged subtitle file")
-	timeMode := flag.String("time-mode", "union", "Timing strategy for merged segments: 'union', 'intersection', 'a', 'b'")
-	thresholdMs := flag.Int("threshold", 1000, "Overlap duration threshold in milliseconds")
+	timeMode := flag.String("time-mode", "union", "Timing strategy for merged segments: 'union', 'intersection', 'proximity', 'a', 'b'")
+	thresholdMs := flag.Int("threshold", 1000, "Overlap/proximity threshold in milliseconds")
 
 	// Styling flags for File A
 	colorA := flag.String("color-a", "", "Font color for file A text (e.g. 'yellow', '#ffffff')")
@@ -49,10 +49,10 @@ func main() {
 
 	// Validate time-mode
 	switch *timeMode {
-	case "union", "intersection", "a", "b":
+	case "union", "intersection", "proximity", "a", "b":
 		// Valid
 	default:
-		fmt.Fprintf(os.Stderr, "Error: Invalid time-mode '%s'. Must be one of 'union', 'intersection', 'a', 'b'.\n", *timeMode)
+		fmt.Fprintf(os.Stderr, "Error: Invalid time-mode '%s'. Must be one of 'union', 'intersection', 'proximity', 'a', 'b'.\n", *timeMode)
 		os.Exit(1)
 	}
 
@@ -255,6 +255,10 @@ func hasOverlap(a, b Subtitle, threshold time.Duration) bool {
 func MergeSubtitles(subsA, subsB []Subtitle, timeMode string, overlapThreshold time.Duration,
 	colorA, colorB string, italicA, italicB, boldA, boldB bool) []Subtitle {
 
+	if timeMode == "proximity" {
+		return mergeByProximity(subsA, subsB, overlapThreshold, colorA, colorB, italicA, italicB, boldA, boldB)
+	}
+
 	var merged []Subtitle
 	mergedB := make(map[int]bool)
 
@@ -336,6 +340,87 @@ func MergeSubtitles(subsA, subsB []Subtitle, timeMode string, overlapThreshold t
 	}
 
 	// Chronologically sort all subtitles by Start time, and then End time
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Start == merged[j].Start {
+			return merged[i].End < merged[j].End
+		}
+		return merged[i].Start < merged[j].Start
+	})
+
+	// Re-assign sequential indices
+	for i := range merged {
+		merged[i].Index = i + 1
+	}
+
+	return merged
+}
+
+// mergeByProximity matches subtitles by closest start-time within the threshold.
+// Each B subtitle is paired with the A subtitle whose start time is nearest.
+// Merged blocks use File A's timing. Unmatched B blocks are appended standalone.
+func mergeByProximity(subsA, subsB []Subtitle, threshold time.Duration,
+	colorA, colorB string, italicA, italicB, boldA, boldB bool) []Subtitle {
+
+	// For each B subtitle, find the closest A subtitle by start-time
+	matches := make(map[int][]Subtitle) // key = index into subsA
+	assignedB := make(map[int]bool)     // key = B subtitle's Index field
+
+	for _, b := range subsB {
+		bestIdx := -1
+		var minDiff time.Duration = -1
+
+		for i, a := range subsA {
+			diff := b.Start - a.Start
+			if diff < 0 {
+				diff = -diff
+			}
+
+			if diff <= threshold {
+				if minDiff == -1 || diff < minDiff {
+					minDiff = diff
+					bestIdx = i
+				}
+			}
+		}
+
+		if bestIdx != -1 {
+			matches[bestIdx] = append(matches[bestIdx], b)
+			assignedB[b.Index] = true
+		}
+	}
+
+	var merged []Subtitle
+
+	// Build merged list: A blocks with their matched B text
+	for i, a := range subsA {
+		textA := applyStyle(a.Text, colorA, italicA, boldA)
+		combinedText := append([]string{}, textA...)
+
+		if matchedB, ok := matches[i]; ok {
+			for _, b := range matchedB {
+				combinedText = append(combinedText, applyStyle(b.Text, colorB, italicB, boldB)...)
+			}
+		}
+
+		merged = append(merged, Subtitle{
+			Start: a.Start,
+			End:   a.End,
+			Text:  combinedText,
+		})
+	}
+
+	// Append unmatched B blocks as standalone segments
+	for _, b := range subsB {
+		if !assignedB[b.Index] {
+			merged = append(merged, Subtitle{
+				Start: b.Start,
+				End:   b.End,
+				Text:  applyStyle(b.Text, colorB, italicB, boldB),
+			})
+		}
+	}
+
+	// Chronologically sort
 	sort.Slice(merged, func(i, j int) bool {
 		if merged[i].Start == merged[j].Start {
 			return merged[i].End < merged[j].End
